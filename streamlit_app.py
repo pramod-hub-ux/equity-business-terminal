@@ -33,6 +33,8 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+MODEL_OPTIONS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-helium"]
+
 # ==============================================================================
 # v5.0 COMPLETE BUSINESS UNDERSTANDING PROMPT
 # ==============================================================================
@@ -521,16 +523,16 @@ def compute_forensics_and_score(data: dict):
 
 
 # ==============================================================================
-# FAST PARALLEL PDF DOWNLOADER & GEMINI ENGINE (WITH SEARCH FALLBACK)
+# FAST PARALLEL PDF DOWNLOADER & STREAMING GEMINI ENGINE (AUTO-FALLBACK)
 # ==============================================================================
-def download_single_pdf(fname: str, url: str, tmpdir: str, referer: str):
-    """Fast fail (5s connect, 12s read, max 15s total) so hanging BSE/NSE servers never freeze the app."""
+def download_single_pdf(fname: str, url: str, tmpdir: str, referer: str, max_mb: float = 20.0):
     req_headers = HEADERS.copy()
     req_headers["Referer"] = referer
     save_path = os.path.join(tmpdir, fname)
     start = time.time()
+    max_bytes = int(max_mb * 1024 * 1024)
     try:
-        resp = requests.get(url, headers=req_headers, timeout=(5, 12), stream=True, allow_redirects=True)
+        resp = requests.get(url, headers=req_headers, timeout=(5, 10), stream=True, allow_redirects=True)
         resp.raise_for_status()
         chunks = resp.iter_content(chunk_size=16384)
         first_chunk = next(chunks, b"")
@@ -541,11 +543,11 @@ def download_single_pdf(fname: str, url: str, tmpdir: str, referer: str):
         with open(save_path, "wb") as f:
             f.write(first_chunk)
             for chunk in chunks:
-                if time.time() - start > 15:
+                if time.time() - start > 12:
                     return None
                 if chunk:
                     total_bytes += len(chunk)
-                    if total_bytes > 45 * 1024 * 1024:
+                    if total_bytes > max_bytes:
                         return None
                     f.write(chunk)
         if total_bytes > 1024:
@@ -560,17 +562,18 @@ def get_file_state(file_obj) -> str:
     return state.name if hasattr(state, "name") else str(state)
 
 
-def generate_business_report(
+def generate_business_report_streaming(
     company_name: str,
     data: dict,
     news_items: list,
     forensics: dict,
     api_key: str,
-    model_name: str,
+    selected_model: str,
     include_ar: bool,
     n_concalls: int,
     n_ppts: int,
     status_box,
+    stream_placeholder,
 ):
     links = data["doc_links"]
     page_url = data["page_url"]
@@ -579,21 +582,25 @@ def generate_business_report(
         to_fetch = []
         if include_ar and links["AR"]:
             lbl, u = links["AR"][0]
-            to_fetch.append((f"AR_{sanitize_filename(lbl)}.pdf", u))
+            to_fetch.append((f"AR_{sanitize_filename(lbl)}.pdf", u, 25.0))
         if links["CR"]:
             lbl, u = links["CR"][0]
-            to_fetch.append((f"CR_{sanitize_filename(lbl)}.pdf", u))
+            to_fetch.append((f"CR_{sanitize_filename(lbl)}.pdf", u, 8.0))
         for i, (period, u) in enumerate(links["Concall"][:n_concalls], 1):
-            to_fetch.append((f"Concall_{sanitize_filename(period)}_{i}.pdf", u))
+            to_fetch.append((f"Concall_{sanitize_filename(period)}_{i}.pdf", u, 8.0))
         for i, (period, u) in enumerate(links["PPT"][:n_ppts], 1):
-            to_fetch.append((f"PPT_{sanitize_filename(period)}_{i}.pdf", u))
+            to_fetch.append((f"PPT_{sanitize_filename(period)}_{i}.pdf", u, 12.0))
         for i, (lbl, u) in enumerate(links["ANN"][:2], 1):
-            to_fetch.append((f"ANN_{i}_{sanitize_filename(lbl)[:35]}.pdf", u))
+            # In Quick Mode, skip giant >4 MB announcements (like Annual Reports filed under Reg 34)
+            ann_cap = 15.0 if include_ar else 4.0
+            if not include_ar and "annual report" in lbl.lower():
+                continue
+            to_fetch.append((f"ANN_{i}_{sanitize_filename(lbl)[:35]}.pdf", u, ann_cap))
 
         downloaded = []
-        status_box.write(f"📥 Fetching {len(to_fetch)} official filings in parallel (max 15s timeout)...")
+        status_box.write(f"📥 Fetching {len(to_fetch)} official filings in parallel...")
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(download_single_pdf, fn, u, tmpdir, page_url) for fn, u in to_fetch]
+            futures = [pool.submit(download_single_pdf, fn, u, tmpdir, page_url, cap) for fn, u, cap in to_fetch]
             for fut in as_completed(futures):
                 res = fut.result()
                 if res:
@@ -629,32 +636,52 @@ def generate_business_report(
                 for f in uploaded:
                     cur = f
                     wait_s = 0
-                    while "PROCESSING" in get_file_state(cur).upper() and wait_s < 40:
+                    while "PROCESSING" in get_file_state(cur).upper() and wait_s < 30:
                         time.sleep(2)
                         wait_s += 2
                         cur = client.files.get(name=cur.name)
                     if "FAILED" not in get_file_state(cur).upper():
                         ready_files.append(cur)
 
-            if ready_files:
-                status_box.write(f"🧠 Writing Complete Business Dossier with {model_name}...")
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=ready_files + [context_text, BUSINESS_DOSSIER_PROMPT],
-                )
-            else:
-                # Graceful fallback if BSE/NSE blocked cloud IP from downloading PDFs
-                status_box.write("🌐 Exchange PDF servers blocked cloud IP — using Screener Data + Live Google Search Grounding...")
-                used_sources.append("Screener.in + Live Google Search Grounding (Exchange PDFs blocked cloud IP)")
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=[context_text, BUSINESS_DOSSIER_PROMPT],
-                    config=types.GenerateContentConfig(
-                        tools=[types.Tool(google_search=types.GoogleSearch())]
-                    ),
-                )
+            # Build ordered model fallback list starting with user's choice
+            models_to_try = [selected_model] + [m for m in MODEL_OPTIONS if m != selected_model]
 
-            return resp.text or "Model returned an empty response.", used_sources
+            if ready_files:
+                contents = ready_files + [context_text, BUSINESS_DOSSIER_PROMPT]
+                cfg = None
+            else:
+                status_box.write("🌐 Using Screener Data + Live Google Search Grounding...")
+                used_sources.append("Screener.in + Live Google Search Grounding")
+                contents = [context_text, BUSINESS_DOSSIER_PROMPT]
+                cfg = types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
+
+            last_err = None
+            for m_name in models_to_try:
+                try:
+                    status_box.write(f"🧠 Streaming Complete Business Dossier with **{m_name}**...")
+                    full_text = ""
+                    stream = client.models.generate_content_stream(
+                        model=m_name,
+                        contents=contents,
+                        config=cfg,
+                    )
+                    for chunk in stream:
+                        txt = getattr(chunk, "text", None)
+                        if txt:
+                            full_text += txt
+                            stream_placeholder.markdown(full_text + " ▌")
+                    if full_text.strip():
+                        stream_placeholder.markdown(full_text)
+                        return full_text, used_sources, m_name
+                except Exception as e:
+                    last_err = e
+                    err_str = str(e)
+                    if any(code in err_str for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "404")):
+                        status_box.write(f"⚠️ {m_name} busy/unavailable — switching automatically to next model...")
+                        continue
+                    raise
+
+            raise RuntimeError(f"All models failed. Last error: {last_err}")
         finally:
             for f in uploaded:
                 try:
@@ -751,17 +778,13 @@ st.sidebar.divider()
 st.sidebar.subheader("Report Depth & Speed")
 mode = st.sidebar.radio(
     "Research Mode",
-    ["Quick (~20s: Concall + PPT + CR + News)", "Deep Dive (~45s: Adds Annual Report)"],
+    ["Quick (~15s: Concall + PPT + CR + News)", "Deep Dive (~40s: Adds Annual Report)"],
     index=0,
 )
 include_ar = mode.startswith("Deep")
 n_concalls = st.sidebar.slider("Concall Transcripts", 1, 3, 1)
 n_ppts = st.sidebar.slider("Investor Presentations", 1, 2, 1)
-model_name = st.sidebar.selectbox(
-    "Gemini Model",
-    ["gemini-4-hydrogen", "gemini-helium", "gemini-3.5-flash-lite"],
-    index=0,
-)
+model_name = st.sidebar.selectbox("Gemini Model (Auto-Fallback ON)", MODEL_OPTIONS, index=0)
 
 st.sidebar.divider()
 enable_technicals = st.sidebar.toggle("Enable Technicals & Charts", value=False)
@@ -819,31 +842,36 @@ with tabs[0]:
 
     report_key = f"report::{comp_name}"
     files_key = f"files::{comp_name}"
+    model_used_key = f"model::{comp_name}"
 
     if st.button("🚀 Generate Complete Business Report", type="primary", width="stretch"):
         if not api_key:
             st.error("Please add GEMINI_API_KEY in Streamlit Secrets (or paste it in the sidebar).")
         else:
-            with st.status(f"Building Complete Business Dossier for {comp_name}...", expanded=True) as status:
-                try:
-                    report_md, used_files = generate_business_report(
-                        company_name=comp_name,
-                        data=data,
-                        news_items=news_items,
-                        forensics=forensics,
-                        api_key=api_key,
-                        model_name=model_name,
-                        include_ar=include_ar,
-                        n_concalls=n_concalls,
-                        n_ppts=n_ppts,
-                        status_box=status,
-                    )
-                    st.session_state[report_key] = report_md
-                    st.session_state[files_key] = used_files
-                    status.update(label="✅ Complete Business Dossier Ready!", state="complete", expanded=False)
-                except Exception as e:
-                    status.update(label="❌ Report generation failed", state="error")
-                    st.error(f"Error: {e}")
+            status = st.status(f"Building Complete Business Dossier for {comp_name}...", expanded=True)
+            stream_area = st.empty()
+            try:
+                report_md, used_files, used_model = generate_business_report_streaming(
+                    company_name=comp_name,
+                    data=data,
+                    news_items=news_items,
+                    forensics=forensics,
+                    api_key=api_key,
+                    selected_model=model_name,
+                    include_ar=include_ar,
+                    n_concalls=n_concalls,
+                    n_ppts=n_ppts,
+                    status_box=status,
+                    stream_placeholder=stream_area,
+                )
+                st.session_state[report_key] = report_md
+                st.session_state[files_key] = used_files
+                st.session_state[model_used_key] = used_model
+                status.update(label=f"✅ Complete Business Dossier Ready ({used_model})!", state="complete", expanded=False)
+                stream_area.empty()
+            except Exception as e:
+                status.update(label="❌ Report generation failed", state="error")
+                st.error(f"Error: {e}")
 
     if report_key in st.session_state:
         st.download_button(
@@ -852,7 +880,7 @@ with tabs[0]:
             file_name=f"{sanitize_filename(comp_name)}_Business_Dossier.md",
             mime="text/markdown",
         )
-        with st.expander("📄 Sources Used by AI", expanded=False):
+        with st.expander(f"📄 Sources Used ({st.session_state.get(model_used_key, model_name)})", expanded=False):
             for fn in st.session_state.get(files_key, []):
                 st.write(f"- `{fn}`")
         st.markdown(st.session_state[report_key])
